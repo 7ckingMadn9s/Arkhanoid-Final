@@ -1,0 +1,1512 @@
+#include <windows.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <commctrl.h>
+#include <vector>
+#include <random>
+#include <chrono>
+#include <cstring>
+#include <atlstr.h>
+#include <cmath>
+#include <unordered_map>
+#include <string>
+#include <algorithm>
+#include <ctime>
+
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "comctl32.lib")
+
+using namespace Gdiplus;
+
+#define GET_X_LPARAM(lp) ((int)(short)LOWORD(lp))
+#define GET_Y_LPARAM(lp) ((int)(short)HIWORD(lp))
+
+ULONG_PTR gdiplusToken;
+GdiplusStartupInput gdiplusStartupInput;
+
+// ========== ОПРЕДЕЛЕНИЯ ДЛЯ УРОВНЕЙ И УСИЛЕНИЙ ==========
+
+// Уровни игры
+enum GameLevel {
+    LEVEL_MENU = -1,
+    LEVEL_1 = 0,
+    LEVEL_2 = 1,
+    LEVEL_3 = 2
+};
+
+// Типы усилений
+enum PowerUpType {
+    POWERUP_NONE = 0,
+    POWERUP_SLOW_BALL = 1,     // Замедление шарика
+    POWERUP_SPLIT_BALL = 2,    // Разделение шарика
+    POWERUP_FAST_PLATFORM = 3  // Ускорение платформы
+};
+
+// Состояние игры
+enum GameState {
+    STATE_MENU,
+    STATE_PLAYING,
+    STATE_PAUSED,
+    STATE_LEVEL_COMPLETE
+};
+
+// ========== СТРУКТУРЫ ДАННЫХ ==========
+
+// Структура для блока
+struct Block {
+    Rect bounds;           // Позиция и размер
+    bool isHovered;        // Наведен ли курсор
+    bool isDestroyed;      // Уничтожен ли блок
+    bool hasPowerUp;       // Содержит ли усиление
+    PowerUpType powerUpType; // Тип усиления
+    Color color;           // Цвет блока
+
+    Block(int x, int y, int width, int height, Color col = Color(100, 150, 200, 180))
+        : bounds(x, y, width, height), isHovered(false), isDestroyed(false),
+        hasPowerUp(false), powerUpType(POWERUP_NONE), color(col) {
+    }
+};
+
+// Структура для усиления
+struct PowerUp {
+    RectF bounds;           // Позиция и размер
+    PowerUpType type;       // Тип усиления
+    bool isActive;          // Активно ли усиление
+    float velocityY;        // Скорость падения
+    Color color;           // Цвет усиления
+
+    PowerUp(float x, float y, float width, float height, PowerUpType t)
+        : bounds(x, y, width, height), type(t), isActive(true), velocityY(100.0f) {
+        // Задаем цвет в зависимости от типа
+        switch (type) {
+        case POWERUP_SLOW_BALL:
+            color = Color(0, 255, 0, 200);      // Зеленый - замедление
+            break;
+        case POWERUP_SPLIT_BALL:
+            color = Color(255, 255, 0, 200);    // Желтый - разделение
+            break;
+        case POWERUP_FAST_PLATFORM:
+            color = Color(255, 0, 255, 200);    // Фиолетовый - ускорение платформы
+            break;
+        default:
+            color = Color(255, 255, 255, 200);
+        }
+    }
+};
+
+// Структура для шарика
+struct Ball {
+    RectF bounds;           // Позиция и размер
+    float velocityX;       // Скорость по X
+    float velocityY;       // Скорость по Y
+    bool isLaunched;       // Запущен ли шарик
+    Color color;           // Цвет шарика
+    bool isActive;         // Активен ли шарик (для разделения)
+    float lastCollisionBlockId; // ID последнего блока для защиты от залипания
+
+    Ball(float x, float y, float size, Color col = Color::Red)
+        : bounds(x, y, size, size), velocityX(0), velocityY(0),
+        isLaunched(false), color(col), isActive(true), lastCollisionBlockId(-1) {
+    }
+};
+
+// Структура для платформы
+struct Platform {
+    RectF bounds;           // Позиция и размер
+    bool isHovered;        // Наведен ли курсор
+    float baseSpeed;       // Базовая скорость
+    float currentSpeed;    // Текущая скорость (с учетом усилений)
+    float velocityX;       // Текущая скорость по X
+    float speedMultiplier; // Множитель скорости
+    float effectTimer;     // Таймер эффекта
+
+    Platform(float x, float y, float width, float height)
+        : bounds(x, y, width, height), isHovered(false),
+        baseSpeed(600.0f), currentSpeed(600.0f), velocityX(0),
+        speedMultiplier(1.0f), effectTimer(0.0f) {
+    }
+
+    void Update(float deltaTime) {
+        if (effectTimer > 0) {
+            effectTimer -= deltaTime;
+            if (effectTimer <= 0) {
+                speedMultiplier = 1.0f;
+                currentSpeed = baseSpeed;
+            }
+        }
+    }
+};
+
+// Структура для кнопки меню
+struct MenuButton {
+    Rect bounds;           // Позиция и размер
+    std::wstring text;     // Текст кнопки
+    bool isHovered;        // Наведен ли курсор
+    GameLevel level;       // Какой уровень открывает
+    bool isLocked;         // Заблокирована ли кнопка
+    bool isCompleted;      // Пройден ли уровень
+
+    MenuButton(int x, int y, int width, int height, const std::wstring& txt, GameLevel lvl)
+        : bounds(x, y, width, height), text(txt), isHovered(false),
+        level(lvl), isLocked(true), isCompleted(false) {
+    }
+};
+
+// Структура для анимации победы
+struct VictoryAnimation {
+    Image* image;
+    float scale;
+    float targetScale;
+    bool isActive;
+    bool isGrowing;
+
+    VictoryAnimation()
+        : image(nullptr), scale(0.1f), targetScale(1.2f), isActive(false), isGrowing(true) {
+    }
+
+    ~VictoryAnimation() {
+        if (image) {
+            delete image;
+            image = nullptr;
+        }
+    }
+
+    void LoadImage(const wchar_t* filePath) {
+        if (image) {
+            delete image;
+        }
+        image = new Image(filePath);
+    }
+
+    void Update(float deltaTime) {
+        if (!isActive) return;
+
+        float growthSpeed = 1.5f * deltaTime;
+
+        if (isGrowing) {
+            scale += growthSpeed;
+            if (scale >= targetScale) {
+                scale = targetScale;
+                isGrowing = false;
+            }
+        }
+        else {
+            scale -= growthSpeed * 0.3f;
+            if (scale <= 1.0f) {
+                scale = 1.0f;
+                isGrowing = false;
+            }
+        }
+    }
+
+    void Reset() {
+        scale = 0.1f;
+        targetScale = 1.2f;
+        isActive = false;
+        isGrowing = true;
+    }
+};
+
+// ========== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ==========
+
+// Коллекции объектов
+std::vector<Block> blocks;
+std::vector<PowerUp> powerUps;
+std::vector<Ball> balls;
+std::vector<MenuButton> menuButtons;
+Platform platform(0, 0, 150, 30);
+VictoryAnimation victoryAnim;
+
+// Состояние игры
+GameState gameState = STATE_MENU;
+GameLevel currentLevel = LEVEL_MENU;
+std::unordered_map<int, bool> levelCompleted; // Пройденные уровни
+
+// Параметры
+const int BLOCK_WIDTH = 70;
+const int BLOCK_HEIGHT = 30;
+const int POWERUP_SIZE = 20;
+Color BLOCK_COLORS[3] = {
+    Color(100, 150, 200, 180),  // Уровень 1 - синий
+    Color(200, 100, 100, 180),  // Уровень 2 - красный
+    Color(100, 200, 100, 180)   // Уровень 3 - зеленый
+};
+Color HOVER_COLOR = Color(255, 200, 100, 180);
+Color PLATFORM_COLOR = Color(128, 0, 128, 255);
+Color PLATFORM_HOVER_COLOR = Color(180, 50, 180, 255);
+Color BORDER_COLOR = Color(255, 255, 0, 255);
+Color MENU_BG_COLOR = Color(30, 30, 60, 255);
+Color BUTTON_COLOR = Color(70, 70, 120, 200);
+Color BUTTON_HOVER_COLOR = Color(100, 100, 180, 200);
+Color BUTTON_LOCKED_COLOR = Color(50, 50, 50, 200);
+Color BUTTON_COMPLETED_COLOR = Color(100, 200, 100, 200);
+
+// Физические параметры
+const float MIN_BALL_SPEED = 300.0f;
+const float MAX_BALL_SPEED = 400.0f;
+const float BASE_BALL_SPEED = 320.0f;
+
+// Двойная буферизация
+HBITMAP hBufferBitmap = NULL;
+HDC hBufferDC = NULL;
+int bufferWidth = 0;
+int bufferHeight = 0;
+
+// Таймер для плавного движения
+UINT_PTR movementTimer = 0;
+const int TIMER_ID = 1;
+const int TIMER_INTERVAL = 16;
+
+// Отслеживание состояния клавиш
+bool keys[2] = { false };
+
+// Переменные для расчета дельты времени
+std::chrono::high_resolution_clock::time_point lastUpdateTime;
+bool timeInitialized = false;
+
+// ========== ПРОТОТИПЫ ФУНКЦИЙ ==========
+LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
+bool IsCursorInRect(int x, int y, const Rect& rect);
+bool IsCursorInRectF(int x, int y, const RectF& rect);
+bool CheckBallPlatformCollision(const Ball& ball, const Platform& platform);
+bool CheckBallBlockCollision(const Ball& ball, const Block& block);
+bool CheckPowerUpPlatformCollision(const PowerUp& powerUp, const Platform& platform);
+void HandleBallBlockCollision(Ball& ball, Block& block, int blockIndex);
+void CreateLevel(HWND hWnd, GameLevel level);
+void CreateMenu(HWND hWnd);
+void DrawBlock(Graphics& graphics, const Block& block);
+void DrawPowerUp(Graphics& graphics, const PowerUp& powerUp);
+void DrawBall(Graphics& graphics, const Ball& ball);
+void DrawPlatform(Graphics& graphics, const Platform& platform);
+void DrawMenu(Graphics& graphics, int width, int height);
+void DrawVictoryAnimation(Graphics& graphics, int width, int height);
+void DrawBorder(Graphics& graphics, int width, int height);
+void UpdateBuffer(HWND hWnd);
+void CleanupBuffer();
+void UpdatePlatformMovement(HWND hWnd, float deltaTime);
+void UpdateBallMovement(HWND hWnd, float deltaTime);
+void UpdatePowerUps(HWND hWnd, float deltaTime);
+void LaunchBall();
+void ResetBall();
+float GetDeltaTime();
+void CheckLevelComplete(HWND hWnd);
+void StartVictoryAnimation();
+void ApplyPowerUp(PowerUpType type);
+void SplitBall();
+void ReturnToMenu();
+void NormalizeBallSpeed(Ball& ball);
+void ResolveCollision(Ball& ball, const Block& block);
+
+// ========== ОСНОВНАЯ ФУНКЦИЯ ==========
+int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
+    _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
+{
+    // Инициализация случайных чисел
+    srand(static_cast<unsigned int>(time(NULL)));
+    
+    OutputDebugString(L"Starting game...\n");
+    GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+    InitCommonControls();
+
+    WNDCLASSEXW wcex = { sizeof(WNDCLASSEX) };
+    wcex.lpfnWndProc = WndProc;
+    wcex.hInstance = hInstance;
+    wcex.lpszClassName = L"ArkanoidGame";
+    RegisterClassExW(&wcex);
+
+    HWND hWnd = CreateWindowW(L"ArkanoidGame", L"Арканоид - Меню выбора уровня",
+        WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
+        CW_USEDEFAULT, 0, 1200, 800,
+        nullptr, nullptr, hInstance, nullptr);
+
+    ShowWindow(hWnd, nCmdShow);
+    UpdateWindow(hWnd);
+
+    // Загружаем картинку для победы
+    victoryAnim.LoadImage(L"victory.jpg");
+    if (victoryAnim.image && victoryAnim.image->GetLastStatus() == Ok) {
+        OutputDebugString(L"Victory image loaded successfully!\n");
+    }
+    else {
+        OutputDebugString(L"Failed to load victory image!\n");
+    }
+
+    // Инициализируем первый уровень как доступный
+    levelCompleted[LEVEL_1] = false;
+    levelCompleted[LEVEL_2] = false;
+    levelCompleted[LEVEL_3] = false;
+
+    movementTimer = SetTimer(hWnd, TIMER_ID, TIMER_INTERVAL, NULL);
+    lastUpdateTime = std::chrono::high_resolution_clock::now();
+    timeInitialized = true;
+
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0))
+    {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    if (movementTimer)
+        KillTimer(hWnd, TIMER_ID);
+
+    CleanupBuffer();
+    GdiplusShutdown(gdiplusToken);
+    return (int)msg.wParam;
+}
+
+// ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
+
+float GetDeltaTime()
+{
+    if (!timeInitialized) return 0.016f;
+
+    auto currentTime = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(currentTime - lastUpdateTime);
+    lastUpdateTime = currentTime;
+
+    float deltaTime = duration.count() / 1000000.0f;
+    
+    // Ограничиваем deltaTime для стабильности физики
+    if (deltaTime > 0.05f) deltaTime = 0.05f;
+    
+    return deltaTime;
+}
+
+void UpdateBuffer(HWND hWnd)
+{
+    RECT clientRect;
+    GetClientRect(hWnd, &clientRect);
+
+    int width = clientRect.right - clientRect.left;
+    int height = clientRect.bottom - clientRect.top;
+
+    if (width != bufferWidth || height != bufferHeight || hBufferDC == NULL)
+    {
+        CleanupBuffer();
+
+        HDC hdc = GetDC(hWnd);
+        hBufferDC = CreateCompatibleDC(hdc);
+        hBufferBitmap = CreateCompatibleBitmap(hdc, width, height);
+        SelectObject(hBufferDC, hBufferBitmap);
+        ReleaseDC(hWnd, hdc);
+
+        bufferWidth = width;
+        bufferHeight = height;
+    }
+}
+
+void CleanupBuffer()
+{
+    if (hBufferBitmap)
+    {
+        DeleteObject(hBufferBitmap);
+        hBufferBitmap = NULL;
+    }
+    if (hBufferDC)
+    {
+        DeleteDC(hBufferDC);
+        hBufferDC = NULL;
+    }
+    bufferWidth = 0;
+    bufferHeight = 0;
+}
+
+bool CheckBallPlatformCollision(const Ball& ball, const Platform& platform)
+{
+    return (ball.bounds.X < platform.bounds.X + platform.bounds.Width &&
+        ball.bounds.X + ball.bounds.Width > platform.bounds.X &&
+        ball.bounds.Y < platform.bounds.Y + platform.bounds.Height &&
+        ball.bounds.Y + ball.bounds.Height > platform.bounds.Y);
+}
+
+bool CheckBallBlockCollision(const Ball& ball, const Block& block)
+{
+    if (block.isDestroyed) return false;
+
+    return (ball.bounds.X < block.bounds.X + block.bounds.Width &&
+        ball.bounds.X + ball.bounds.Width > block.bounds.X &&
+        ball.bounds.Y < block.bounds.Y + block.bounds.Height &&
+        ball.bounds.Y + ball.bounds.Height > block.bounds.Y);
+}
+
+bool CheckPowerUpPlatformCollision(const PowerUp& powerUp, const Platform& platform)
+{
+    return (powerUp.bounds.X < platform.bounds.X + platform.bounds.Width &&
+        powerUp.bounds.X + powerUp.bounds.Width > platform.bounds.X &&
+        powerUp.bounds.Y < platform.bounds.Y + platform.bounds.Height &&
+        powerUp.bounds.Y + powerUp.bounds.Height > platform.bounds.Y);
+}
+
+void ResolveCollision(Ball& ball, const Block& block)
+{
+    // Вычисляем разницу между центрами
+    float ballCenterX = ball.bounds.X + ball.bounds.Width / 2;
+    float ballCenterY = ball.bounds.Y + ball.bounds.Height / 2;
+    float blockCenterX = block.bounds.X + block.bounds.Width / 2;
+    float blockCenterY = block.bounds.Y + block.bounds.Height / 2;
+    
+    // Вычисляем перекрытия по осям
+    float overlapX = (ball.bounds.Width / 2 + block.bounds.Width / 2) - fabs(ballCenterX - blockCenterX);
+    float overlapY = (ball.bounds.Height / 2 + block.bounds.Height / 2) - fabs(ballCenterY - blockCenterY);
+    
+    // Определяем сторону столкновения по минимальному перекрытию
+    if (overlapX < overlapY) {
+        // Столкновение по горизонтали
+        if (ballCenterX > blockCenterX) {
+            // Справа от блока
+            ball.bounds.X += overlapX;
+        } else {
+            // Слева от блока
+            ball.bounds.X -= overlapX;
+        }
+        ball.velocityX = -ball.velocityX;
+    } else {
+        // Столкновение по вертикали
+        if (ballCenterY > blockCenterY) {
+            // Снизу от блока
+            ball.bounds.Y += overlapY;
+        } else {
+            // Сверху от блока
+            ball.bounds.Y -= overlapY;
+        }
+        ball.velocityY = -ball.velocityY;
+    }
+    
+    // Добавляем небольшой случайный фактор для предотвращения зацикливания
+    float randomFactor = ((rand() % 11) - 5) / 100.0f; // От -0.05 до +0.05
+    ball.velocityX += randomFactor * fabs(ball.velocityX);
+    ball.velocityY += randomFactor * fabs(ball.velocityY);
+    
+    // Нормализуем скорость
+    NormalizeBallSpeed(ball);
+}
+
+void HandleBallBlockCollision(Ball& ball, Block& block, int blockIndex)
+{
+    if (block.isDestroyed) return;
+    
+    // Защита от повторного столкновения с тем же блоком
+    if (ball.lastCollisionBlockId == blockIndex) {
+        return;
+    }
+    
+    ball.lastCollisionBlockId = blockIndex;
+    
+    // Разрешаем физику столкновения
+    ResolveCollision(ball, block);
+
+    // Разрушаем блок
+    block.isDestroyed = true;
+
+    // Если блок содержал усиление - создаем его
+    if (block.hasPowerUp) {
+        float powerUpX = block.bounds.X + (block.bounds.Width - POWERUP_SIZE) / 2.0f;
+        float powerUpY = block.bounds.Y + (block.bounds.Height - POWERUP_SIZE) / 2.0f;
+        powerUps.push_back(PowerUp(powerUpX, powerUpY, (float)POWERUP_SIZE, (float)POWERUP_SIZE, block.powerUpType));
+    }
+}
+
+void NormalizeBallSpeed(Ball& ball)
+{
+    // Вычисляем текущую скорость
+    float currentSpeed = sqrt(ball.velocityX * ball.velocityX + ball.velocityY * ball.velocityY);
+    
+    // Если скорость слишком мала или велика, нормализуем
+    if (currentSpeed < MIN_BALL_SPEED || currentSpeed > MAX_BALL_SPEED) {
+        float targetSpeed = BASE_BALL_SPEED;
+        if (currentSpeed < MIN_BALL_SPEED) targetSpeed = MIN_BALL_SPEED;
+        if (currentSpeed > MAX_BALL_SPEED) targetSpeed = MAX_BALL_SPEED;
+        
+        float scale = targetSpeed / currentSpeed;
+        ball.velocityX *= scale;
+        ball.velocityY *= scale;
+    }
+}
+
+void CreateLevel(HWND hWnd, GameLevel level)
+{
+    RECT clientRect;
+    GetClientRect(hWnd, &clientRect);
+    int width = clientRect.right - clientRect.left;
+    int height = clientRect.bottom - clientRect.top;
+
+    // Очищаем коллекции
+    blocks.clear();
+    powerUps.clear();
+    balls.clear();
+    victoryAnim.Reset();
+
+    // Создаем основной шарик
+    balls.push_back(Ball(0, 0, 20));
+
+    // Устанавливаем начальные параметры платформы
+    platform.baseSpeed = 600.0f;
+    platform.currentSpeed = 600.0f;
+    platform.speedMultiplier = 1.0f;
+    platform.effectTimer = 0.0f;
+
+    int borderMargin = 10;
+    int startX = borderMargin;
+    int startY = borderMargin + 50; // Отступ сверху для информации об уровне
+
+    // Создаем блоки в зависимости от уровня
+    int rows = 0, cols = 0;
+    Color levelColor;
+
+    switch (level) {
+    case LEVEL_1:
+        // Уровень 1: простая сетка
+        rows = 6;
+        cols = 10;
+        levelColor = BLOCK_COLORS[0];
+        break;
+    case LEVEL_2:
+        // Уровень 2: пирамида
+        rows = 7;
+        cols = 9;
+        levelColor = BLOCK_COLORS[1];
+        break;
+    case LEVEL_3:
+        // Уровень 3: шахматная доска
+        rows = 8;
+        cols = 12;
+        levelColor = BLOCK_COLORS[2];
+        break;
+    default:
+        rows = 5;
+        cols = 8;
+        levelColor = Color::Gray;
+    }
+
+    int blockSpacing = 5;
+    int totalBlockWidth = cols * (BLOCK_WIDTH + blockSpacing) - blockSpacing;
+    int totalBlockHeight = rows * (BLOCK_HEIGHT + blockSpacing) - blockSpacing;
+
+    startX = (width - totalBlockWidth) / 2;
+    if (startX < borderMargin) startX = borderMargin;
+
+    // Вектор для особых блоков (по 3 каждого типа на уровень)
+    std::vector<PowerUpType> specialBlocks;
+    for (int i = 0; i < 3; i++) specialBlocks.push_back(POWERUP_SLOW_BALL);
+    for (int i = 0; i < 3; i++) specialBlocks.push_back(POWERUP_SPLIT_BALL);
+    for (int i = 0; i < 3; i++) specialBlocks.push_back(POWERUP_FAST_PLATFORM);
+
+    // Перемешиваем особые блоки
+    std::random_device rd;
+    std::mt19937 g(rd());
+    std::shuffle(specialBlocks.begin(), specialBlocks.end(), g);
+
+    int specialIndex = 0;
+
+    // Создаем блоки с уникальным узором для каждого уровня
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < cols; c++) {
+            int posX = startX + c * (BLOCK_WIDTH + blockSpacing);
+            int posY = startY + r * (BLOCK_HEIGHT + blockSpacing);
+
+            bool isSpecial = false;
+            PowerUpType powerUpType = POWERUP_NONE;
+
+            // Определяем, будет ли блок особенным в зависимости от уровня
+            switch (level) {
+            case LEVEL_1:
+                // Уровень 1: каждый 5-й блок особый
+                if ((r * cols + c) % 5 == 0 && specialIndex < 9) {
+                    isSpecial = true;
+                    powerUpType = specialBlocks[specialIndex++];
+                }
+                break;
+            case LEVEL_2:
+                // Уровень 2: блоки по краям особые
+                if ((r == 0 || r == rows - 1 || c == 0 || c == cols - 1) && specialIndex < 9) {
+                    isSpecial = true;
+                    powerUpType = specialBlocks[specialIndex++];
+                }
+                break;
+            case LEVEL_3:
+                // Уровень 3: шахматный узор для особых блоков
+                if (((r + c) % 2 == 0) && specialIndex < 9) {
+                    isSpecial = true;
+                    powerUpType = specialBlocks[specialIndex++];
+                }
+                break;
+            }
+
+            Block block(posX, posY, BLOCK_WIDTH, BLOCK_HEIGHT, levelColor);
+            if (isSpecial) {
+                block.hasPowerUp = true;
+                block.powerUpType = powerUpType;
+                // Делаем особые блоки немного ярче
+                block.color = Color(
+                    min(255, block.color.GetR() + 50),
+                    min(255, block.color.GetG() + 50),
+                    min(255, block.color.GetB() + 50),
+                    block.color.GetA()
+                );
+            }
+            blocks.push_back(block);
+        }
+    }
+
+    // Позиционируем платформу
+    platform.bounds.X = (float)((width - platform.bounds.Width) / 2);
+    platform.bounds.Y = (float)(height - 100);
+
+    // Позиционируем шарик
+    ResetBall();
+
+    gameState = STATE_PLAYING;
+    currentLevel = level;
+
+    UpdateBuffer(hWnd);
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+void CreateMenu(HWND hWnd)
+{
+    RECT clientRect;
+    GetClientRect(hWnd, &clientRect);
+    int width = clientRect.right - clientRect.left;
+    int height = clientRect.bottom - clientRect.top;
+
+    menuButtons.clear();
+
+    int buttonWidth = 200;
+    int buttonHeight = 60;
+    int buttonSpacing = 20;
+    int totalHeight = 3 * buttonHeight + 2 * buttonSpacing;
+    int startY = (height - totalHeight) / 2;
+
+    // Кнопка уровня 1 (всегда доступна)
+    MenuButton btn1((width - buttonWidth) / 2, startY, buttonWidth, buttonHeight,
+        L"Уровень 1", LEVEL_1);
+    btn1.isLocked = false;
+    btn1.isCompleted = levelCompleted[LEVEL_1];
+    menuButtons.push_back(btn1);
+
+    // Кнопка уровня 2 (доступна после прохождения уровня 1)
+    MenuButton btn2((width - buttonWidth) / 2, startY + buttonHeight + buttonSpacing,
+        buttonWidth, buttonHeight, L"Уровень 2", LEVEL_2);
+    btn2.isLocked = !levelCompleted[LEVEL_1];
+    btn2.isCompleted = levelCompleted[LEVEL_2];
+    menuButtons.push_back(btn2);
+
+    // Кнопка уровня 3 (доступна после прохождения уровня 2)
+    MenuButton btn3((width - buttonWidth) / 2, startY + 2 * (buttonHeight + buttonSpacing),
+        buttonWidth, buttonHeight, L"Уровень 3", LEVEL_3);
+    btn3.isLocked = !levelCompleted[LEVEL_2];
+    btn3.isCompleted = levelCompleted[LEVEL_3];
+    menuButtons.push_back(btn3);
+
+    gameState = STATE_MENU;
+    currentLevel = LEVEL_MENU;
+
+    UpdateBuffer(hWnd);
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+bool IsCursorInRect(int x, int y, const Rect& rect)
+{
+    return (x >= rect.X && x <= rect.X + rect.Width &&
+        y >= rect.Y && y <= rect.Y + rect.Height);
+}
+
+bool IsCursorInRectF(int x, int y, const RectF& rect)
+{
+    return (x >= rect.X && x <= rect.X + rect.Width &&
+        y >= rect.Y && y <= rect.Y + rect.Height);
+}
+
+void ResetBall()
+{
+    if (balls.empty()) return;
+
+    balls[0].bounds.X = platform.bounds.X + (platform.bounds.Width - balls[0].bounds.Width) / 2;
+    balls[0].bounds.Y = platform.bounds.Y - balls[0].bounds.Height - 5;
+    balls[0].velocityX = 0;
+    balls[0].velocityY = 0;
+    balls[0].isLaunched = false;
+    balls[0].lastCollisionBlockId = -1;
+}
+
+void LaunchBall()
+{
+    if (balls.empty() || victoryAnim.isActive || gameState != STATE_PLAYING) return;
+
+    for (auto& ball : balls) {
+        if (!ball.isLaunched) {
+            // Задаем начальную скорость под углом
+            ball.velocityX = 0.0f;
+            ball.velocityY = -BASE_BALL_SPEED;
+            ball.isLaunched = true;
+        }
+    }
+    OutputDebugString(L"Ball launched!\n");
+}
+
+void CheckLevelComplete(HWND hWnd)
+{
+    if (victoryAnim.isActive || gameState != STATE_PLAYING) return;
+
+    bool allDestroyed = true;
+    for (const auto& block : blocks) {
+        if (!block.isDestroyed) {
+            allDestroyed = false;
+            break;
+        }
+    }
+
+    if (allDestroyed) {
+        // Отмечаем уровень как пройденный
+        levelCompleted[currentLevel] = true;
+
+        // Разблокируем следующий уровень
+        if (currentLevel == LEVEL_1 && !levelCompleted[LEVEL_2]) {
+            // Уровень 2 теперь доступен
+        }
+        else if (currentLevel == LEVEL_2 && !levelCompleted[LEVEL_3]) {
+            // Уровень 3 теперь доступен
+        }
+
+        StartVictoryAnimation();
+        gameState = STATE_LEVEL_COMPLETE;
+        InvalidateRect(hWnd, NULL, FALSE);
+        OutputDebugString(L"Level complete!\n");
+    }
+}
+
+void StartVictoryAnimation()
+{
+    victoryAnim.isActive = true;
+    victoryAnim.scale = 0.1f;
+    victoryAnim.targetScale = 1.2f;
+    victoryAnim.isGrowing = true;
+    OutputDebugString(L"Victory animation started!\n");
+}
+
+void ApplyPowerUp(PowerUpType type)
+{
+    switch (type) {
+    case POWERUP_SLOW_BALL:
+        // Замедляем все шарики
+        for (auto& ball : balls) {
+            ball.velocityX *= 0.7f;
+            ball.velocityY *= 0.7f;
+        }
+        OutputDebugString(L"PowerUp: Slow Ball applied\n");
+        break;
+
+    case POWERUP_SPLIT_BALL:
+        // Разделяем шарики
+        SplitBall();
+        OutputDebugString(L"PowerUp: Split Ball applied\n");
+        break;
+
+    case POWERUP_FAST_PLATFORM:
+        // Ускоряем платформу на 10 секунд
+        platform.speedMultiplier = 2.0f;
+        platform.currentSpeed = platform.baseSpeed * platform.speedMultiplier;
+        platform.effectTimer = 10.0f;
+        OutputDebugString(L"PowerUp: Fast Platform applied\n");
+        break;
+    }
+}
+
+void SplitBall()
+{
+    // Создаем копии активных шариков с разными направлениями
+    std::vector<Ball> newBalls;
+    for (const auto& originalBall : balls) {
+        if (originalBall.isActive && originalBall.isLaunched) {
+            // Первый новый шарик (влево)
+            Ball newBall1 = originalBall;
+            newBall1.velocityX = -fabs(originalBall.velocityX);
+            newBall1.color = Color(255, 165, 0, 255); // Оранжевый
+            newBall1.lastCollisionBlockId = -1;
+            newBalls.push_back(newBall1);
+
+            // Второй новый шарик (вправо)
+            Ball newBall2 = originalBall;
+            newBall2.velocityX = fabs(originalBall.velocityX);
+            newBall2.color = Color(0, 191, 255, 255); // Голубой
+            newBall2.lastCollisionBlockId = -1;
+            newBalls.push_back(newBall2);
+        }
+    }
+
+    // Добавляем новые шарики (но не более 6 всего)
+    for (const auto& newBall : newBalls) {
+        if (balls.size() < 6) {
+            balls.push_back(newBall);
+        }
+    }
+}
+
+void UpdatePlatformMovement(HWND hWnd, float deltaTime)
+{
+    if (gameState != STATE_PLAYING || victoryAnim.isActive) return;
+
+    platform.Update(deltaTime);
+
+    RECT clientRect;
+    GetClientRect(hWnd, &clientRect);
+    int width = clientRect.right - clientRect.left;
+    int height = clientRect.bottom - clientRect.top;
+
+    if (keys[0]) {
+        platform.velocityX = -platform.currentSpeed;
+    }
+    else if (keys[1]) {
+        platform.velocityX = platform.currentSpeed;
+    }
+    else {
+        platform.velocityX = 0;
+    }
+
+    platform.bounds.X += platform.velocityX * deltaTime;
+
+    int borderMargin = 10;
+    if (platform.bounds.X < borderMargin) {
+        platform.bounds.X = (float)borderMargin;
+        platform.velocityX = 0;
+    }
+    if (platform.bounds.X + platform.bounds.Width > width - borderMargin) {
+        platform.bounds.X = (float)(width - platform.bounds.Width - borderMargin);
+        platform.velocityX = 0;
+    }
+
+    // Обновляем позиции неприкрепленных шариков
+    for (auto& ball : balls) {
+        if (!ball.isLaunched) {
+            ball.bounds.X = platform.bounds.X + (platform.bounds.Width - ball.bounds.Width) / 2;
+        }
+    }
+}
+
+void UpdateBallMovement(HWND hWnd, float deltaTime)
+{
+    if (gameState != STATE_PLAYING || victoryAnim.isActive) return;
+
+    RECT clientRect;
+    GetClientRect(hWnd, &clientRect);
+    int width = clientRect.right - clientRect.left;
+    int height = clientRect.bottom - clientRect.top;
+
+    // Удаляем неактивные шарики
+    balls.erase(std::remove_if(balls.begin(), balls.end(),
+        [](const Ball& ball) { return !ball.isActive; }), balls.end());
+
+    // Если нет активных шариков - создаем новый
+    if (balls.empty()) {
+        balls.push_back(Ball(0, 0, 20));
+        ResetBall();
+    }
+
+    for (auto& ball : balls) {
+        if (!ball.isLaunched) continue;
+
+        // Сохраняем старую позицию для отката при столкновении
+        float oldX = ball.bounds.X;
+        float oldY = ball.bounds.Y;
+
+        // Нормализуем скорость
+        NormalizeBallSpeed(ball);
+
+        // Обновляем позицию
+        ball.bounds.X += ball.velocityX * deltaTime;
+        ball.bounds.Y += ball.velocityY * deltaTime;
+
+        // Проверка границ экрана
+        int borderMargin = 10;
+        if (ball.bounds.X < borderMargin) {
+            ball.bounds.X = (float)borderMargin;
+            ball.velocityX = -ball.velocityX;
+        }
+        else if (ball.bounds.X + ball.bounds.Width > width - borderMargin) {
+            ball.bounds.X = (float)(width - borderMargin - ball.bounds.Width);
+            ball.velocityX = -ball.velocityX;
+        }
+
+        if (ball.bounds.Y < borderMargin) {
+            ball.bounds.Y = (float)borderMargin;
+            ball.velocityY = -ball.velocityY;
+        }
+        else if (ball.bounds.Y + ball.bounds.Height > height - borderMargin) {
+            // Шарик упал вниз
+            ball.isActive = false;
+            continue;
+        }
+
+        // Проверяем столкновение с платформой
+        if (CheckBallPlatformCollision(ball, platform)) {
+            // Откатываем позицию
+            ball.bounds.X = oldX;
+            ball.bounds.Y = oldY;
+
+            // Вычисляем точку удара относительно центра платформы
+            float platformCenter = platform.bounds.X + platform.bounds.Width / 2.0f;
+            float ballCenter = ball.bounds.X + ball.bounds.Width / 2.0f;
+
+            // Нормализованное значение от -1 до 1
+            float relativeIntersection = (ballCenter - platformCenter) / (platform.bounds.Width / 2.0f);
+
+            // Угол отскока (от -60 до 60 градусов)
+            float angle = relativeIntersection * 1.0472f; // 60 градусов в радианах
+
+            // Устанавливаем новую скорость
+            float speed = sqrt(ball.velocityX * ball.velocityX + ball.velocityY * ball.velocityY);
+            speed = max(speed, MIN_BALL_SPEED);
+
+            ball.velocityX = sin(angle) * speed;
+            ball.velocityY = -cos(angle) * speed; // Всегда вверх
+
+            // Корректируем позицию
+            ball.bounds.Y = platform.bounds.Y - ball.bounds.Height - 0.1f;
+
+            // Добавляем немного скорости от движения платформы
+            ball.velocityX += platform.velocityX * 0.2f;
+
+            // Нормализуем скорость
+            NormalizeBallSpeed(ball);
+            
+            // Сбрасываем ID последнего блока
+            ball.lastCollisionBlockId = -1;
+        }
+
+        // Проверяем столкновение с блоками
+        bool collisionOccurred = false;
+        for (int i = 0; i < blocks.size(); i++) {
+            auto& block = blocks[i];
+            if (CheckBallBlockCollision(ball, block)) {
+                // Откатываем позицию
+                ball.bounds.X = oldX;
+                ball.bounds.Y = oldY;
+                
+                // Обрабатываем столкновение
+                HandleBallBlockCollision(ball, block, i);
+                
+                // После столкновения с блоком выходим из цикла
+                collisionOccurred = true;
+                break;
+            }
+        }
+        
+        // Если было столкновение, сбрасываем старый ID через кадр
+        if (collisionOccurred) {
+            // На следующем кадре разрешим новое столкновение
+            // Эта логика будет в следующем кадре
+        } else {
+            // Если не было столкновения, сбрасываем ID
+            ball.lastCollisionBlockId = -1;
+        }
+    }
+
+    // Проверяем завершение уровня
+    CheckLevelComplete(hWnd);
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+void UpdatePowerUps(HWND hWnd, float deltaTime)
+{
+    if (gameState != STATE_PLAYING) return;
+
+    for (auto& powerUp : powerUps) {
+        if (!powerUp.isActive) continue;
+
+        // Двигаем усиление вниз
+        powerUp.bounds.Y += powerUp.velocityY * deltaTime;
+
+        // Проверяем столкновение с платформой
+        if (CheckPowerUpPlatformCollision(powerUp, platform)) {
+            ApplyPowerUp(powerUp.type);
+            powerUp.isActive = false;
+        }
+
+        // Проверяем выход за пределы экрана
+        RECT clientRect;
+        GetClientRect(hWnd, &clientRect);
+        if (powerUp.bounds.Y > clientRect.bottom) {
+            powerUp.isActive = false;
+        }
+    }
+
+    // Удаляем неактивные усиления
+    powerUps.erase(std::remove_if(powerUps.begin(), powerUps.end(),
+        [](const PowerUp& pu) { return !pu.isActive; }), powerUps.end());
+}
+
+void DrawBlock(Graphics& graphics, const Block& block)
+{
+    if (block.isDestroyed) return;
+
+    Color fillColor = block.isHovered ? HOVER_COLOR : block.color;
+    SolidBrush brush(fillColor);
+    graphics.FillRectangle(&brush, block.bounds);
+
+    Pen borderPen(Color::White, 1.0f);
+    graphics.DrawRectangle(&borderPen, block.bounds);
+
+    // Если блок содержит усиление, рисуем символ
+    if (block.hasPowerUp) {
+        FontFamily fontFamily(L"Arial");
+        Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+        SolidBrush textBrush(Color::Black);
+
+        StringFormat format;
+        format.SetAlignment(StringAlignmentCenter);
+        format.SetLineAlignment(StringAlignmentCenter);
+
+        std::wstring symbol;
+        switch (block.powerUpType) {
+        case POWERUP_SLOW_BALL: symbol = L"S"; break;
+        case POWERUP_SPLIT_BALL: symbol = L"D"; break;
+        case POWERUP_FAST_PLATFORM: symbol = L"F"; break;
+        default: symbol = L"?";
+        }
+
+        graphics.DrawString(symbol.c_str(), -1, &font,
+            RectF((REAL)block.bounds.X, (REAL)block.bounds.Y,
+                (REAL)block.bounds.Width, (REAL)block.bounds.Height),
+            &format, &textBrush);
+    }
+}
+
+void DrawPowerUp(Graphics& graphics, const PowerUp& powerUp)
+{
+    if (!powerUp.isActive) return;
+
+    SolidBrush brush(powerUp.color);
+    graphics.FillEllipse(&brush, powerUp.bounds);
+
+    Pen borderPen(Color::White, 1.0f);
+    graphics.DrawEllipse(&borderPen, powerUp.bounds);
+
+    // Рисуем символ типа усиления
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    SolidBrush textBrush(Color::Black);
+
+    StringFormat format;
+    format.SetAlignment(StringAlignmentCenter);
+    format.SetLineAlignment(StringAlignmentCenter);
+
+    std::wstring symbol;
+    switch (powerUp.type) {
+    case POWERUP_SLOW_BALL: symbol = L"S"; break;
+    case POWERUP_SPLIT_BALL: symbol = L"D"; break;
+    case POWERUP_FAST_PLATFORM: symbol = L"F"; break;
+    default: symbol = L"?";
+    }
+
+    graphics.DrawString(symbol.c_str(), -1, &font,
+        RectF(powerUp.bounds.X, powerUp.bounds.Y,
+            powerUp.bounds.Width, powerUp.bounds.Height),
+        &format, &textBrush);
+}
+
+void DrawBall(Graphics& graphics, const Ball& ball)
+{
+    if (!ball.isActive) return;
+
+    SolidBrush brush(ball.color);
+    graphics.FillEllipse(&brush, ball.bounds);
+
+    Pen borderPen(Color::White, 1.0f);
+    graphics.DrawEllipse(&borderPen, ball.bounds);
+}
+
+void DrawPlatform(Graphics& graphics, const Platform& platform)
+{
+    Color fillColor = platform.isHovered ? PLATFORM_HOVER_COLOR : PLATFORM_COLOR;
+    SolidBrush brush(fillColor);
+
+    Rect platformRect((int)platform.bounds.X, (int)platform.bounds.Y,
+        (int)platform.bounds.Width, (int)platform.bounds.Height);
+    graphics.FillRectangle(&brush, platformRect);
+
+    Pen borderPen(Color::White, 2.0f);
+    graphics.DrawRectangle(&borderPen, platformRect);
+}
+
+void DrawMenu(Graphics& graphics, int width, int height)
+{
+    // Фон меню
+    SolidBrush bgBrush(MENU_BG_COLOR);
+    graphics.FillRectangle(&bgBrush, 0, 0, width, height);
+
+    // Заголовок
+    FontFamily titleFontFamily(L"Arial");
+    Font titleFont(&titleFontFamily, 36, FontStyleBold, UnitPixel);
+    SolidBrush titleBrush(Color::White);
+
+    StringFormat titleFormat;
+    titleFormat.SetAlignment(StringAlignmentCenter);
+
+    std::wstring title = L"АРКАНОИД";
+    graphics.DrawString(title.c_str(), -1, &titleFont,
+        PointF((REAL)width / 2, 50.0f), &titleFormat, &titleBrush);
+
+    // Кнопки
+    for (const auto& button : menuButtons) {
+        Color buttonColor;
+        if (button.isLocked)
+            buttonColor = BUTTON_LOCKED_COLOR;
+        else if (button.isCompleted)
+            buttonColor = BUTTON_COMPLETED_COLOR;
+        else if (button.isHovered)
+            buttonColor = BUTTON_HOVER_COLOR;
+        else
+            buttonColor = BUTTON_COLOR;
+
+        SolidBrush brush(buttonColor);
+        graphics.FillRectangle(&brush, button.bounds);
+
+        Pen borderPen(Color::White, 2.0f);
+        graphics.DrawRectangle(&borderPen, button.bounds);
+
+        // Текст кнопки
+        FontFamily fontFamily(L"Arial");
+        Font font(&fontFamily, 16, FontStyleBold, UnitPixel);
+        SolidBrush textBrush(Color::White);
+
+        StringFormat format;
+        format.SetAlignment(StringAlignmentCenter);
+        format.SetLineAlignment(StringAlignmentCenter);
+
+        std::wstring buttonText = button.text;
+        if (button.isCompleted)
+            buttonText += L" ✓";
+        if (button.isLocked)
+            buttonText += L" (заблокировано)";
+
+        graphics.DrawString(buttonText.c_str(), -1, &font,
+            RectF((REAL)button.bounds.X, (REAL)button.bounds.Y,
+                (REAL)button.bounds.Width, (REAL)button.bounds.Height),
+            &format, &textBrush);
+    }
+}
+
+void DrawVictoryAnimation(Graphics& graphics, int width, int height)
+{
+    if (!victoryAnim.isActive) return;
+
+    if (!victoryAnim.image || victoryAnim.image->GetLastStatus() != Ok) {
+        // Рисуем текстовое сообщение если нет картинки
+        FontFamily fontFamily(L"Arial");
+        Font font(&fontFamily, 48, FontStyleBold, UnitPixel);
+        SolidBrush textBrush(Color(255, 255, 0, 0));
+
+        StringFormat format;
+        format.SetAlignment(StringAlignmentCenter);
+        format.SetLineAlignment(StringAlignmentCenter);
+
+        graphics.DrawString(L"ПОБЕДА!", -1, &font,
+            RectF(0, 0, (REAL)width, (REAL)height),
+            &format, &textBrush);
+        return;
+    }
+
+    // Рисуем масштабированное изображение
+    int imageWidth = (int)(victoryAnim.image->GetWidth() * victoryAnim.scale);
+    int imageHeight = (int)(victoryAnim.image->GetHeight() * victoryAnim.scale);
+
+    int x = (width - imageWidth) / 2;
+    int y = (height - imageHeight) / 2;
+
+    graphics.DrawImage(victoryAnim.image, x, y, imageWidth, imageHeight);
+}
+
+void DrawBorder(Graphics& graphics, int width, int height)
+{
+    Pen borderPen(BORDER_COLOR, 3.0f);
+    graphics.DrawRectangle(&borderPen, 0, 0, width - 1, height - 1);
+}
+
+void ReturnToMenu()
+{
+    gameState = STATE_MENU;
+    currentLevel = LEVEL_MENU;
+    victoryAnim.Reset();
+}
+
+LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message)
+    {
+    case WM_CREATE:
+        CreateMenu(hWnd);
+        break;
+
+    case WM_TIMER:
+        if (wParam == TIMER_ID)
+        {
+            float deltaTime = GetDeltaTime();
+
+            if (gameState == STATE_PLAYING || gameState == STATE_LEVEL_COMPLETE) {
+                UpdatePlatformMovement(hWnd, deltaTime);
+                UpdateBallMovement(hWnd, deltaTime);
+                UpdatePowerUps(hWnd, deltaTime);
+            }
+
+            if (victoryAnim.isActive) {
+                victoryAnim.Update(deltaTime);
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+        }
+        return 0;
+
+    case WM_MOUSEMOVE:
+    {
+        int x = GET_X_LPARAM(lParam);
+        int y = GET_Y_LPARAM(lParam);
+
+        bool needRedraw = false;
+
+        if (gameState == STATE_MENU) {
+            for (auto& button : menuButtons) {
+                bool nowHovered = IsCursorInRect(x, y, button.bounds);
+                if (nowHovered != button.isHovered) {
+                    button.isHovered = nowHovered;
+                    needRedraw = true;
+                }
+            }
+        }
+        else if (gameState == STATE_PLAYING) {
+            // Проверяем наведение на блоки
+            for (auto& block : blocks) {
+                if (block.isDestroyed) continue;
+
+                bool nowHovered = IsCursorInRect(x, y, block.bounds);
+                if (nowHovered != block.isHovered) {
+                    block.isHovered = nowHovered;
+                    needRedraw = true;
+                }
+            }
+
+            // Проверяем наведение на платформу
+            bool platformNowHovered = IsCursorInRectF(x, y, platform.bounds);
+            if (platformNowHovered != platform.isHovered) {
+                platform.isHovered = platformNowHovered;
+                needRedraw = true;
+            }
+
+            // Меняем курсор при наведении
+            if (platformNowHovered) {
+                SetCursor(LoadCursor(NULL, IDC_HAND));
+            }
+            else {
+                bool anyHovered = false;
+                for (const auto& block : blocks) {
+                    if (!block.isDestroyed && block.isHovered) {
+                        anyHovered = true;
+                        break;
+                    }
+                }
+                SetCursor(anyHovered ? LoadCursor(NULL, IDC_HAND) : LoadCursor(NULL, IDC_ARROW));
+            }
+        }
+
+        if (needRedraw) {
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
+
+        // Отслеживаем выход курсора за пределы окна
+        TRACKMOUSEEVENT tme;
+        tme.cbSize = sizeof(TRACKMOUSEEVENT);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hWnd;
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        if (gameState == STATE_MENU) {
+            for (auto& button : menuButtons) {
+                button.isHovered = false;
+            }
+        }
+        else if (gameState == STATE_PLAYING) {
+            for (auto& block : blocks) {
+                block.isHovered = false;
+            }
+            platform.isHovered = false;
+        }
+        InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+
+    case WM_LBUTTONDOWN:
+    {
+        int x = GET_X_LPARAM(lParam);
+        int y = GET_Y_LPARAM(lParam);
+
+        if (gameState == STATE_MENU) {
+            for (const auto& button : menuButtons) {
+                if (!button.isLocked && IsCursorInRect(x, y, button.bounds)) {
+                    CreateLevel(hWnd, button.level);
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+    {
+        switch (wParam)
+        {
+        case VK_LEFT:
+            keys[0] = true;
+            break;
+        case VK_RIGHT:
+            keys[1] = true;
+            break;
+        case VK_SPACE:
+            LaunchBall();
+            break;
+        case 'R':
+        case 'r':
+            if (gameState == STATE_PLAYING) {
+                CreateLevel(hWnd, currentLevel);
+            }
+            break;
+        case 'M':
+        case 'm':
+            ReturnToMenu();
+            CreateMenu(hWnd);
+            break;
+        case 'G':
+        case 'g':
+            // Тестовая победа
+            for (auto& block : blocks) {
+                block.isDestroyed = true;
+            }
+            CheckLevelComplete(hWnd);
+            break;
+        }
+        return 0;
+    }
+
+    case WM_KEYUP:
+        switch (wParam)
+        {
+        case VK_LEFT:
+            keys[0] = false;
+            break;
+        case VK_RIGHT:
+            keys[1] = false;
+            break;
+        }
+        return 0;
+
+    case WM_SIZE:
+        if (gameState == STATE_MENU) {
+            CreateMenu(hWnd);
+        }
+        else if (gameState == STATE_PLAYING) {
+            CreateLevel(hWnd, currentLevel);
+        }
+        UpdateBuffer(hWnd);
+        InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+
+    case WM_GETMINMAXINFO:
+    {
+        LPMINMAXINFO lpMMI = (LPMINMAXINFO)lParam;
+        lpMMI->ptMinTrackSize.x = 800;
+        lpMMI->ptMinTrackSize.y = 600;
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+
+        UpdateBuffer(hWnd);
+
+        Graphics graphics(hBufferDC);
+        graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+        graphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+
+        // Фон
+        Image background(L"kosmos.jpg");
+        if (background.GetLastStatus() == Ok) {
+            graphics.DrawImage(&background, 0, 0, bufferWidth, bufferHeight);
+        }
+        else {
+            SolidBrush backgroundBrush(Color::Black);
+            graphics.FillRectangle(&backgroundBrush, 0, 0, bufferWidth, bufferHeight);
+        }
+
+        if (gameState == STATE_MENU) {
+            DrawMenu(graphics, bufferWidth, bufferHeight);
+        }
+        else if (gameState == STATE_PLAYING || gameState == STATE_LEVEL_COMPLETE) {
+            // Рисуем все игровые объекты
+            for (const auto& block : blocks) {
+                DrawBlock(graphics, block);
+            }
+
+            for (const auto& powerUp : powerUps) {
+                DrawPowerUp(graphics, powerUp);
+            }
+
+            for (const auto& ball : balls) {
+                DrawBall(graphics, ball);
+            }
+
+            DrawPlatform(graphics, platform);
+            DrawBorder(graphics, bufferWidth, bufferHeight);
+
+            // Рисуем информацию об уровне
+            FontFamily fontFamily(L"Arial");
+            Font font(&fontFamily, 16, FontStyleRegular, UnitPixel);
+            SolidBrush textBrush(Color::White);
+
+            std::wstring levelText;
+            switch (currentLevel) {
+            case LEVEL_1: levelText = L"Уровень 1"; break;
+            case LEVEL_2: levelText = L"Уровень 2"; break;
+            case LEVEL_3: levelText = L"Уровень 3"; break;
+            }
+
+            graphics.DrawString(levelText.c_str(), -1, &font,
+                PointF(10.0f, 10.0f), &textBrush);
+
+            // Рисуем количество шариков
+            std::wstring ballsText = L"Шариков: " + std::to_wstring(balls.size());
+            graphics.DrawString(ballsText.c_str(), -1, &font,
+                PointF(10.0f, 30.0f), &textBrush);
+
+            // Рисуем анимацию победы поверх всего
+            DrawVictoryAnimation(graphics, bufferWidth, bufferHeight);
+
+            // Инструкции
+            std::wstring instructions = L"Управление: ← → - движение, ПРОБЕЛ - запуск шарика, R - перезапуск уровня, M - меню";
+            graphics.DrawString(instructions.c_str(), -1, &font,
+                PointF(bufferWidth / 2.0f - 200.0f, (float)bufferHeight - 20.0f), &textBrush);
+        }
+
+        // Копируем буфер на экран
+        BitBlt(hdc, 0, 0, bufferWidth, bufferHeight, hBufferDC, 0, 0, SRCCOPY);
+
+        EndPaint(hWnd, &ps);
+    }
+    break;
+
+    case WM_DESTROY:
+        if (movementTimer)
+            KillTimer(hWnd, TIMER_ID);
+        CleanupBuffer();
+        PostQuitMessage(0);
+        break;
+
+    default:
+        return DefWindowProc(hWnd, message, wParam, lParam);
+    }
+    return 0;
+}
